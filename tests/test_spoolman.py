@@ -74,14 +74,22 @@ class MacroRenderTest(unittest.TestCase):
         self.cfg = klipper_config()
         self.env = jinja2.Environment("{%", "%}", "{", "}")
         self.calls, self.info, self.vars = [], [], {}
-        self.lanes = {"extruder%d" % i: {"spool_id": None, "material": "", "color": ""} for i in range(4)}
+        self.use_lanes({"extruder%d" % i: i for i in range(4)})
         self.extruder, self.state, self.spoolman = "extruder1", "standby", "http://10.0.0.5:7912"
+
+    def use_lanes(self, tools):
+        """Lane name -> tool number. AFC drops a head's own extruderN lane when a changer feeds it."""
+        self.lanes = {name: {"spool_id": None, "material": "", "color": "", "extruder": "extruder%d" % tool}
+                      for name, tool in tools.items()}
+        self.heads = {"extruder%d" % i: {"lane_loaded": None, "lanes": [n for n, t in tools.items() if t == i]}
+                      for i in range(4)}
 
     def printer(self):
         p = {"toolhead": {"extruder": self.extruder}, "print_stats": {"state": self.state},
              "AFC": {"spoolman": self.spoolman, "lanes": list(self.lanes)},
              "save_variables": {"variables": self.vars}}
         p.update({"AFC_lane " + k: v for k, v in self.lanes.items()})
+        p.update({"AFC_extruder " + k: v for k, v in self.heads.items()})
         return p
 
     def run_macro(self, name, **params):
@@ -195,6 +203,90 @@ class MacroRenderTest(unittest.TestCase):
         self.run_macro("SPOOLMAN_STATUS")
         self.assertIn("T1: spool 174, PETG #FFD700 (active tool)", self.info[0])
         self.assertIn("T0: no spool", self.info[0])
+
+    # A filament changer: lane1 to lane4 feed T0 to T3, one each.
+    def use_changer(self):
+        self.use_lanes({"lane%d" % (i + 1): i for i in range(4)})
+
+    # A changer with several lanes into T0. T1 has its own lane.
+    def use_shared_head(self):
+        self.use_lanes({"lane1": 0, "lane2": 0, "extruder1": 1})
+        self.lanes["lane1"]["spool_id"], self.lanes["lane2"]["spool_id"] = 41, 42
+        self.extruder = "extruder"
+
+    def test_changer_set_tool(self):
+        self.use_changer()
+        self.lanes["lane1"]["spool_id"] = 174
+        lines = self.run_macro("SPOOLMAN_SET_TOOL", TOOL=3, SPOOL=174)
+        self.assertEqual(lines, ["SET_SPOOL_ID LANE=lane1 SPOOL_ID=",
+                                 'SPOOLMAN_ECHO MSG="Spool 174 taken off T0 (lane1)"',
+                                 "SET_SPOOL_ID LANE=lane4 SPOOL_ID=174",
+                                 "_SPOOLMAN_SET_TOOL_DONE TOOL=3 SPOOL=174 ACTIVATE=0 LANE=lane4"])
+
+    def test_changer_done(self):
+        self.use_changer()
+        self.lanes["lane4"]["spool_id"] = 174
+        lines = self.run_macro("_SPOOLMAN_SET_TOOL_DONE", TOOL=3, SPOOL=174, ACTIVATE=1, LANE="lane4")
+        self.assertEqual(self.calls, [("spoolman_set_active_spool", {"spool_id": 174})])
+        self.assertEqual(lines, ['SPOOLMAN_ECHO MSG="Tool 3 has spool 174 (active)"'])
+
+    def test_changer_activate_and_pickup(self):
+        self.use_changer()
+        self.lanes["lane4"]["spool_id"] = 42
+        for macro, param in (("SPOOLMAN_ACTIVATE_TOOL", "TOOL"), ("_SPOOLMAN_TOOL_PICKED", "T")):
+            for loaded in (None, "lane4", "gone"):      # "gone": AFC remembers a lane it no longer has
+                self.calls, self.heads["extruder3"]["lane_loaded"] = [], loaded
+                self.run_macro(macro, **{param: 3})
+                self.assertEqual(self.calls, [("spoolman_set_active_spool", {"spool_id": 42})], (macro, loaded))
+
+    def test_changer_clear_all_and_status(self):
+        self.use_changer()
+        self.lanes["lane2"].update(spool_id=174, material="PETG", color="#FFD700")
+        lines = self.run_macro("SPOOLMAN_CLEAR_TOOL", ALL=1)
+        self.assertEqual(lines, ["SPOOLMAN_SET_TOOL TOOL=%d LANE=lane%d SPOOL=0" % (i, i + 1) for i in range(4)])
+        self.run_macro("SPOOLMAN_STATUS")
+        self.assertIn("T1 (lane2): spool 174, PETG #FFD700 (active tool)", self.info[0])
+        self.assertIn("T3 (lane4): no spool", self.info[0])
+
+    def test_shared_head_uses_loaded_lane(self):
+        self.use_shared_head()
+        for lane, spool in (("lane1", 41), ("lane2", 42)):
+            self.heads["extruder0"]["lane_loaded"] = lane
+            self.run_macro("_SPOOLMAN_TOOL_PICKED", T=0)
+            self.assertEqual(self.calls[-1], ("spoolman_set_active_spool", {"spool_id": spool}))
+            self.run_macro("SPOOLMAN_ACTIVATE_TOOL")
+            self.assertEqual(self.calls[-1], ("spoolman_set_active_spool", {"spool_id": spool}))
+            self.assertIn("SET_SPOOL_ID LANE=%s SPOOL_ID=9" % lane, self.run_macro("SPOOLMAN_SET_TOOL", SPOOL=9))
+
+    def test_shared_head_with_nothing_loaded_does_not_guess(self):
+        self.use_shared_head()
+        for state in ("standby", "printing"):
+            self.state = state
+            lines = self.run_macro("SPOOLMAN_SET_TOOL", SPOOL=9)
+            self.assertEqual(len(lines), 1)
+            self.assertTrue(lines[0].startswith('_SPOOLMAN_PROBLEM MSG="Tool 0 has several AFC lanes (lane1, lane2)'))
+            self.calls = []
+            lines = self.run_macro("SPOOLMAN_ACTIVATE_TOOL")
+            self.assertTrue(lines[0].startswith('_SPOOLMAN_PROBLEM MSG="Tool 0 has several AFC lanes (lane1, lane2)'))
+            # Print start picks a tool up before it loads it, so this isn't a problem yet.
+            lines = self.run_macro("_SPOOLMAN_TOOL_PICKED", T=0)
+            self.assertEqual(lines, ['SPOOLMAN_ECHO MSG="T0 picked up: no lane is loaded, so no spool is active"'])
+            self.assertEqual(self.calls, [("spoolman_set_active_spool", {"spool_id": None})] * 2)
+
+    def test_shared_head_clear_all_clears_every_lane(self):
+        self.use_shared_head()
+        lines = self.run_macro("SPOOLMAN_CLEAR_TOOL", ALL=1)
+        self.assertIn("SPOOLMAN_SET_TOOL TOOL=0 LANE=lane2 SPOOL=0", lines)
+        self.assertIn("SET_SPOOL_ID LANE=lane2 SPOOL_ID=",
+                      self.run_macro("SPOOLMAN_SET_TOOL", TOOL=0, LANE="lane2", SPOOL=0))
+
+    def test_pickup_ignores_unknown_tool_and_missing_afc_objects(self):
+        for t in ("", "7", "x"):
+            self.assertEqual(self.run_macro("_SPOOLMAN_TOOL_PICKED", T=t), [])
+        self.heads = {}
+        self.lanes["extruder2"]["spool_id"] = 42
+        self.run_macro("_SPOOLMAN_TOOL_PICKED", T=2)
+        self.assertEqual(self.calls, [("spoolman_set_active_spool", {"spool_id": 42})])
 
 
 class ScriptTest(unittest.TestCase):
