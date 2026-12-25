@@ -9,6 +9,7 @@ spool 174, meaning that one spool depleted while the other does not.
 This plugin ties the spool to the *tool* instead, using AFC, which OpenCreator already uses. This plugin will make sure that:
 
 - Each tool (AFC lane `extruder0` to `extruder3` for T0 to T3) keeps its own Spoolman spool ID, across restarts.
+  With a filament changer such as an ACE, a tool uses the spool of the AFC lane loaded in it, or of its only lane.
 - When a tool is picked up, at print start or at a tool change, that tool's spool becomes the active spool in
   Spoolman, so usage is booked on the spool that is actually printing. AFC doesn't do this itself on the
   Creator 5, so the plugin hooks into `C5_TOOL_SELECT`, the command every tool pickup goes through.
